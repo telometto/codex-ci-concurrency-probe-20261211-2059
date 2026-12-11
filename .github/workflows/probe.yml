@@ -26,7 +26,7 @@ on:
 # Every cohort uses the same branch and SHA; batch/sample are absent here.
 concurrency:
   group: flake-check-full-${{ github.repository }}-${{ github.ref_name }}-${{ inputs.expected_sha || github.sha }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
