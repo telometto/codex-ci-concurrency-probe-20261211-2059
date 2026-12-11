@@ -1,0 +1,146 @@
+name: Concurrency Probe
+run-name: "${{ inputs.batch }} / sample-${{ inputs.sample }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Exact revision under test
+        required: true
+        type: string
+      batch:
+        description: Observation cohort (does not partition concurrency)
+        required: true
+        type: string
+      sample:
+        description: Request identity (does not partition concurrency)
+        required: true
+        type: string
+      hold_seconds:
+        description: Synthetic worker duration, 1 to 30 seconds
+        required: false
+        default: "12"
+        type: string
+
+# Effective workflow_dispatch group/policy from reviewed nix-config PR 7486.
+# Every cohort uses the same branch and SHA; batch/sample are absent here.
+concurrency:
+  group: flake-check-full-${{ github.repository }}-${{ github.ref_name }}-${{ inputs.expected_sha || github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  classify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      full: ${{ steps.select.outputs.full }}
+      hold_seconds: ${{ steps.select.outputs.hold_seconds }}
+    steps:
+      - name: Validate revision and select synthetic full work
+        id: select
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          HOLD_SECONDS: ${{ inputs.hold_seconds }}
+          BATCH: ${{ inputs.batch }}
+          SAMPLE: ${{ inputs.sample }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, re, time
+          expected = os.environ["EXPECTED_SHA"]
+          if not re.fullmatch(r"[0-9a-f]{40}", expected) or expected != os.environ["GITHUB_SHA"]:
+              raise SystemExit("Requested revision does not match resolved revision")
+          seconds = int(os.environ["HOLD_SECONDS"])
+          if not 1 <= seconds <= 30:
+              raise SystemExit("Worker duration outside bounded probe limits")
+          print(json.dumps({
+              "phase": "classify",
+              "at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_number": os.environ["GITHUB_RUN_NUMBER"],
+              "sha": os.environ["GITHUB_SHA"],
+              "batch": os.environ["BATCH"],
+              "sample": os.environ["SAMPLE"],
+          }), flush=True)
+          time.sleep(6)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"full=true\nhold_seconds={seconds}\n")
+          PY
+
+  grouped:
+    needs: classify
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Synthetic grouped work
+        env:
+          HOLD_SECONDS: ${{ needs.classify.outputs.hold_seconds }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, time
+          print(json.dumps({"phase": "grouped-start", "run_id": os.environ["GITHUB_RUN_ID"], "at": datetime.datetime.now(datetime.timezone.utc).isoformat()}), flush=True)
+          time.sleep(int(os.environ["HOLD_SECONDS"]))
+          print(json.dumps({"phase": "grouped-success", "run_id": os.environ["GITHUB_RUN_ID"], "at": datetime.datetime.now(datetime.timezone.utc).isoformat()}), flush=True)
+          PY
+
+  lifecycle:
+    needs: classify
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Synthetic lifecycle work
+        env:
+          HOLD_SECONDS: ${{ needs.classify.outputs.hold_seconds }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, time
+          print(json.dumps({"phase": "lifecycle-start", "run_id": os.environ["GITHUB_RUN_ID"], "at": datetime.datetime.now(datetime.timezone.utc).isoformat()}), flush=True)
+          time.sleep(max(1, int(os.environ["HOLD_SECONDS"]) // 2))
+          print(json.dumps({"phase": "lifecycle-success", "run_id": os.environ["GITHUB_RUN_ID"], "at": datetime.datetime.now(datetime.timezone.utc).isoformat()}), flush=True)
+          PY
+
+  flake-check:
+    name: flake-check
+    needs: [classify, grouped, lifecycle]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Require all selected synthetic work
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          needs = json.loads(os.environ["NEEDS"])
+          errors = [f"{name}: expected success, got {needs.get(name, {}).get('result')}" for name in ("classify", "grouped", "lifecycle") if needs.get(name, {}).get("result") != "success"]
+          if needs.get("classify", {}).get("outputs", {}).get("full") != "true":
+              errors.append("Full coverage was not selected")
+          if errors:
+              raise SystemExit("\n".join(errors))
+          print("Every selected synthetic job succeeded")
+          PY
+
+  coverage-result:
+    name: full-suite
+    needs: [classify, grouped, lifecycle]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Require full coverage and selected work
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          needs = json.loads(os.environ["NEEDS"])
+          errors = [f"{name}: expected success, got {needs.get(name, {}).get('result')}" for name in ("classify", "grouped", "lifecycle") if needs.get(name, {}).get("result") != "success"]
+          if needs.get("classify", {}).get("outputs", {}).get("full") != "true":
+              errors.append("Full coverage was not selected")
+          if errors:
+              raise SystemExit("\n".join(errors))
+          print("Full synthetic suite succeeded")
+          PY
