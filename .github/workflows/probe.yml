@@ -2,6 +2,8 @@ name: Concurrency Probe
 run-name: "${{ inputs.batch }} / sample-${{ inputs.sample }}"
 
 on:
+  pull_request:
+    types: [ready_for_review]
   workflow_dispatch:
     inputs:
       expected_sha:
@@ -22,10 +24,10 @@ on:
         default: "12"
         type: string
 
-# Effective workflow_dispatch group/policy from reviewed nix-config PR 7486.
+# Effective full-request group/policy, with a native PR event control.
 # Every cohort uses the same branch and SHA; batch/sample are absent here.
 concurrency:
-  group: flake-check-full-${{ github.repository }}-${{ github.ref_name }}-${{ inputs.expected_sha || github.sha }}
+  group: flake-check-full-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}-${{ inputs.expected_sha || github.event.pull_request.head.sha || github.sha }}
   cancel-in-progress: true
 
 permissions:
@@ -43,14 +45,14 @@ jobs:
         id: select
         env:
           EXPECTED_SHA: ${{ inputs.expected_sha }}
-          HOLD_SECONDS: ${{ inputs.hold_seconds }}
+          HOLD_SECONDS: ${{ inputs.hold_seconds || '12' }}
           BATCH: ${{ inputs.batch }}
           SAMPLE: ${{ inputs.sample }}
         run: |
           python3 - <<'PY'
           import datetime, json, os, re, time
           expected = os.environ["EXPECTED_SHA"]
-          if not re.fullmatch(r"[0-9a-f]{40}", expected) or expected != os.environ["GITHUB_SHA"]:
+          if expected and (not re.fullmatch(r"[0-9a-f]{40}", expected) or expected != os.environ["GITHUB_SHA"]):
               raise SystemExit("Requested revision does not match resolved revision")
           seconds = int(os.environ["HOLD_SECONDS"])
           if not 1 <= seconds <= 30:
